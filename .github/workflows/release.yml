@@ -1,0 +1,28 @@
+# Compila y publica una versión cada vez que cambia version.txt en main: binarios, checksums e instaladores.
+# Así cualquiera puede comprobar que lo que instala sale de este código. Con "releases inmutables" activado
+# en el repo, nada de una versión publicada se puede cambiar después.
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths: [version.txt]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compilar (corre los tests antes)
+        run: ./build.sh
+      - name: Publicar la versión
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(cat version.txt)
+          gh release create "$VERSION" dist/* install.sh uninstall.sh --target "$GITHUB_SHA" --title "$VERSION" \
+            --notes "Built by GitHub Actions from commit $GITHUB_SHA. To verify: sha256sum -c watchmyvps-agent-linux-<arch>.sha256"

@@ -1,11 +1,11 @@
-# Compila y publica una versión cada vez que cambia version.txt en main: binarios, checksums e instaladores.
+# Compila y publica una versión cada vez que cambia version.txt en master: binarios, checksums e instaladores.
 # Así cualquiera puede comprobar que lo que instala sale de este código. Con "releases inmutables" activado
 # en el repo, nada de una versión publicada se puede cambiar después.
 name: release
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths: [version.txt]
   workflow_dispatch:
 

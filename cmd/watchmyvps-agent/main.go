@@ -30,7 +30,7 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	metrics := collector.New("/proc", version)
+	metrics := collector.New("/proc", "/sys/fs/cgroup", version)
 
 	switch {
 	case *showVersion:

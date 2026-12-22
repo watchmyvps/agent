@@ -5,6 +5,7 @@ package collector
 import (
 	"bufio"
 	"errors"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -243,6 +244,7 @@ type processStat struct {
 	ticks     uint64 // utime + stime
 	startTime uint64
 	rssPages  int64
+	owner     processOwner
 }
 
 // parseProcessStat lee /proc/<pid>/stat. El nombre va entre paréntesis y puede contener espacios o ")".
@@ -266,6 +268,57 @@ func parseProcessStat(content string) (processStat, error) {
 	startTime, _ := strconv.ParseUint(fields[19], 10, 64)
 	rssPages, _ := strconv.ParseInt(fields[21], 10, 64)
 	return processStat{pid: pid, name: content[open+1 : close], ticks: utime + stime, startTime: startTime, rssPages: rssPages}, nil
+}
+
+// processOwner dice de quién es un proceso: un contenedor o un servicio de systemd (nunca los dos).
+type processOwner struct {
+	service   string
+	container string
+	// Carpeta del contenedor dentro de /sys/fs/cgroup. Vacía con cgroup v1.
+	containerPath string
+}
+
+// "docker-<id>.scope" (Docker con systemd), "<id>" (Docker sin systemd), "libpod-<id>.scope" (Podman), "cri-containerd-<id>.scope" (Kubernetes).
+var containerCgroup = regexp.MustCompile(`^(?:[a-z-]+-)?([0-9a-f]{64})(?:\.scope)?$`)
+
+// El ID que muestra `docker ps`.
+const shortContainerID = 12
+
+// parseProcessCgroup lee /proc/<pid>/cgroup. Cada línea es "jerarquía:controladores:ruta"; en cgroup v2 hay una sola, "0::/ruta".
+func parseProcessCgroup(content string) processOwner {
+	service := ""
+	for _, line := range strings.Split(content, "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		segments := strings.Split(parts[2], "/")
+		for i, segment := range segments {
+			if match := containerCgroup.FindStringSubmatch(segment); match != nil {
+				owner := processOwner{container: match[1][:shortContainerID]}
+				if parts[0] == "0" {
+					owner.containerPath = strings.Join(segments[:i+1], "/")
+				}
+				return owner
+			}
+			// "user@1000" es la sesión de un usuario, no un servicio.
+			if name, found := strings.CutSuffix(segment, ".service"); found && !strings.HasPrefix(name, "user@") {
+				service = name
+			}
+		}
+	}
+	return processOwner{service: service}
+}
+
+// parseKeyedValue busca "clave valor" en archivos como cpu.stat, memory.stat y memory.events. Si no está, 0.
+func parseKeyedValue(content, key string) uint64 {
+	for _, line := range strings.Split(content, "\n") {
+		if name, value, found := strings.Cut(line, " "); found && name == key {
+			number, _ := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+			return number
+		}
+	}
+	return 0
 }
 
 func hasAnyPrefix(value string, prefixes []string) bool {

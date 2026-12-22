@@ -24,12 +24,17 @@ It prints exactly the JSON that is sent every minute:
 | Space and inodes of each disk | `/proc/self/mounts` and `statfs` |
 | Network traffic | `/proc/net/dev` |
 | Top processes: name, count, CPU, memory and start time | `/proc/<pid>/stat` |
+| The systemd service or container each of those processes belongs to | `/proc/<pid>/cgroup` |
+| Each container: short ID, CPU, memory, memory limit, killed processes and start time | `/sys/fs/cgroup` (cgroup v2) |
 | Processes the system killed for lack of memory | `/proc/vmstat` |
 | Time of the last boot | `/proc/stat` |
 | Server name, operating system, kernel and architecture | `hostname`, `/etc/os-release`, `/proc/sys/kernel/osrelease` |
 
 For each process it only reads the short name, never its arguments (that's where passwords usually go).
 It doesn't read files, logs or environment variables.
+
+Containers are identified by the short ID you see in `docker ps`, not by name: only the Docker socket gives the name, and access to it
+is equivalent to root. The agent never touches it.
 
 ## Install
 

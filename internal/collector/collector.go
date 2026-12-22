@@ -25,7 +25,9 @@ type Payload struct {
 	Disks     []Disk    `json:"disks"`
 	Net       Net       `json:"net"`
 	Procs     []Process `json:"procs"`
-	OOMKills  *uint64   `json:"oom_kills,omitempty"`
+	// Solo con cgroup v2 (Ubuntu 22.04, Debian 11 o más nuevos). Vacío si no hay contenedores.
+	Containers []Container `json:"containers,omitempty"`
+	OOMKills   *uint64     `json:"oom_kills,omitempty"`
 }
 
 type AgentInfo struct {
@@ -71,13 +73,16 @@ type Net struct {
 	TxBps float64 `json:"tx_bps"`
 }
 
-// Process agrupa los procesos con el mismo nombre (12 workers de php-fpm se reportan como uno).
+// Process agrupa los procesos con el mismo nombre dentro del mismo servicio o contenedor (12 workers de php-fpm se reportan como uno).
 type Process struct {
-	Name   string  `json:"name"`
-	Count  int     `json:"count"`
-	CPUPct float64 `json:"cpu_pct"`
-	MemRSS uint64  `json:"mem_rss"`
-	MemPct float64 `json:"mem_pct"`
+	Name string `json:"name"`
+	// De quién es: servicio de systemd ("nginx") o contenedor (ID corto, como en `docker ps`). Vacíos si no es de ninguno.
+	Service   string  `json:"service,omitempty"`
+	Container string  `json:"container,omitempty"`
+	Count     int     `json:"count"`
+	CPUPct    float64 `json:"cpu_pct"`
+	MemRSS    uint64  `json:"mem_rss"`
+	MemPct    float64 `json:"mem_pct"`
 	// Unix s en que arrancaron los procesos más nuevos del grupo (máx. 10): el panel ve si el problema empezó justo después.
 	Starts []int64 `json:"starts"`
 }
@@ -96,19 +101,22 @@ type processKey struct {
 
 // Collector guarda la lectura anterior: CPU, red y procesos se calculan como diferencia entre dos lecturas.
 type Collector struct {
-	procRoot string
-	version  string
+	procRoot   string
+	cgroupRoot string
+	version    string
 
 	previousAt        time.Time
 	previousTotal     cpuTimes
 	previousCores     []cpuTimes
 	previousNet       netTotals
 	previousProcTicks map[processKey]uint64
-	primed            bool
+	// Microsegundos de CPU usados por cada contenedor en la lectura anterior.
+	previousContainerCPU map[string]uint64
+	primed               bool
 }
 
-func New(procRoot, version string) *Collector {
-	return &Collector{procRoot: procRoot, version: version}
+func New(procRoot, cgroupRoot, version string) *Collector {
+	return &Collector{procRoot: procRoot, cgroupRoot: cgroupRoot, version: version}
 }
 
 // Prime toma la lectura base. Sin ella, la primera medición de CPU no tendría con qué compararse.
@@ -121,7 +129,9 @@ func (c *Collector) Prime() error {
 	c.previousTotal = total
 	c.previousCores = cores
 	c.previousNet = parseNetDev(c.readFile("net/dev"))
-	c.previousProcTicks, _ = c.readProcessTicks()
+	ticks, processes := c.readProcessTicks()
+	c.previousProcTicks = ticks
+	_, c.previousContainerCPU = c.readContainers(processes, 0, 1, 0)
 	c.primed = true
 	return nil
 }
@@ -185,12 +195,15 @@ func (c *Collector) Collect(interval time.Duration) (*Payload, error) {
 
 	currentTicks, processes := c.readProcessTicks()
 	payload.Procs = topProcesses(processes, c.previousProcTicks, elapsed, cpuCount, memory.total, bootTime)
+	containers, containerCPU := c.readContainers(processes, elapsed, cpuCount, bootTime)
+	payload.Containers = containers
 
 	c.previousAt = now
 	c.previousTotal = total
 	c.previousCores = cores
 	c.previousNet = network
 	c.previousProcTicks = currentTicks
+	c.previousContainerCPU = containerCPU
 	return payload, nil
 }
 
@@ -269,7 +282,7 @@ func (c *Collector) readDisks() []Disk {
 	return disks
 }
 
-// readProcessTicks lee /proc/<pid>/stat de todos los procesos.
+// readProcessTicks lee /proc/<pid>/stat y /proc/<pid>/cgroup de todos los procesos.
 func (c *Collector) readProcessTicks() (map[processKey]uint64, []processStat) {
 	entries, err := os.ReadDir(c.procRoot)
 	ticks := map[processKey]uint64{}
@@ -290,21 +303,27 @@ func (c *Collector) readProcessTicks() (map[processKey]uint64, []processStat) {
 		if err != nil {
 			continue
 		}
+		stat.owner = parseProcessCgroup(c.readFile(filepath.Join(entry.Name(), "cgroup")))
 		ticks[processKey{stat.pid, stat.startTime}] = stat.ticks
 		processes = append(processes, stat)
 	}
 	return ticks, processes
 }
 
-// topProcesses agrupa por nombre y devuelve los que más CPU y memoria usan (máximo 2×5, sin repetir).
+type processGroup struct {
+	name, service, container string
+}
+
+// topProcesses agrupa por nombre y dueño (servicio o contenedor) y devuelve los que más CPU y memoria usan (máximo 2×5, sin repetir).
 func topProcesses(processes []processStat, previousTicks map[processKey]uint64, elapsedS float64, cpuCount int, memTotal uint64, bootTime int64) []Process {
 	pageSize := uint64(os.Getpagesize())
-	groups := map[string]*Process{}
+	groups := map[processGroup]*Process{}
 	for _, stat := range processes {
-		group, exists := groups[stat.name]
+		key := processGroup{stat.name, stat.owner.service, stat.owner.container}
+		group, exists := groups[key]
 		if !exists {
-			group = &Process{Name: stat.name}
-			groups[stat.name] = group
+			group = &Process{Name: key.name, Service: key.service, Container: key.container}
+			groups[key] = group
 		}
 		group.Count++
 		group.Starts = append(group.Starts, bootTime+int64(stat.startTime/clockTicksPerSecond))
@@ -325,12 +344,12 @@ func topProcesses(processes []processStat, previousTicks map[processKey]uint64, 
 	}
 
 	selected := []Process{}
-	seen := map[string]bool{}
+	seen := map[*Process]bool{}
 	pick := func(less func(a, b *Process) bool) {
 		sort.Slice(all, func(i, j int) bool { return less(all[i], all[j]) })
 		for _, group := range all[:min(topProcessesPerMetric, len(all))] {
-			if !seen[group.Name] && (group.CPUPct > 0 || group.MemRSS > 0) {
-				seen[group.Name] = true
+			if !seen[group] && (group.CPUPct > 0 || group.MemRSS > 0) {
+				seen[group] = true
 				selected = append(selected, *group)
 			}
 		}

@@ -1,6 +1,9 @@
 package collector
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -140,6 +143,86 @@ func TestTopProcessesGroupsByName(t *testing.T) {
 		if process.Name == "nuevo" && process.CPUPct != 0 {
 			t.Fatalf("un proceso sin lectura anterior no debería sumar CPU: %+v", process)
 		}
+	}
+}
+
+func TestParseProcessCgroup(t *testing.T) {
+	id := strings.Repeat("3e3e6c510448", 6)[:64]
+	cases := map[string]processOwner{
+		"0::/system.slice/nginx.service\n":                                         {service: "nginx"},
+		"0::/system.slice/system-postgresql.slice/postgresql@16-main.service\n":    {service: "postgresql@16-main"},
+		"0::/user.slice/user-1000.slice/session-3.scope\n":                         {},
+		"0::/user.slice/user-1000.slice/user@1000.service/init.scope\n":            {},
+		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/bot.service\n": {service: "bot"},
+		"0::/\n": {},
+		"":       {},
+		"0::/system.slice/docker-" + id + ".scope\n":                               {container: "3e3e6c510448", containerPath: "/system.slice/docker-" + id + ".scope"},
+		"0::/docker/" + id + "\n":                                                  {container: "3e3e6c510448", containerPath: "/docker/" + id},
+		"0::/machine.slice/libpod-" + id + ".scope/container\n":                    {container: "3e3e6c510448", containerPath: "/machine.slice/libpod-" + id + ".scope"},
+		"0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-" + id + ".scope\n": {container: "3e3e6c510448", containerPath: "/kubepods.slice/kubepods-pod1.slice/cri-containerd-" + id + ".scope"},
+		// cgroup v1: se sabe de quién es, pero las cifras del contenedor están en otras rutas y no se leen.
+		"4:memory:/docker/" + id + "\n1:name=systemd:/docker/" + id + "\n0::/system.slice/containerd.service\n": {container: "3e3e6c510448"},
+		"4:memory:/system.slice/nginx.service\n1:name=systemd:/system.slice/nginx.service\n":                    {service: "nginx"},
+	}
+	for content, expected := range cases {
+		if owner := parseProcessCgroup(content); owner != expected {
+			t.Errorf("%q: %+v, se esperaba %+v", content, owner, expected)
+		}
+	}
+}
+
+func TestTopProcessesSeparatesOwners(t *testing.T) {
+	processes := []processStat{
+		{pid: 1, startTime: 1, name: "node", rssPages: 10, owner: processOwner{container: "aaaaaaaaaaaa"}},
+		{pid: 2, startTime: 1, name: "node", rssPages: 30, owner: processOwner{container: "bbbbbbbbbbbb"}},
+		{pid: 3, startTime: 1, name: "node", rssPages: 20, owner: processOwner{service: "shop-api"}},
+	}
+	memory := map[processOwner]uint64{}
+	for _, process := range topProcesses(processes, nil, 10, 1, 1<<40, 0) {
+		memory[processOwner{service: process.Service, container: process.Container}] = process.MemRSS / uint64(os.Getpagesize())
+	}
+	if len(memory) != 3 || memory[processOwner{container: "aaaaaaaaaaaa"}] != 10 || memory[processOwner{container: "bbbbbbbbbbbb"}] != 30 || memory[processOwner{service: "shop-api"}] != 20 {
+		t.Fatalf("cada dueño debería ir aparte: %+v", memory)
+	}
+}
+
+func TestReadContainers(t *testing.T) {
+	root := t.TempDir()
+	write := func(container string, files map[string]string) {
+		if err := os.MkdirAll(filepath.Join(root, container), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, content := range files {
+			if err := os.WriteFile(filepath.Join(root, container, name), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write("limited", map[string]string{
+		"memory.current": "1000\n", "memory.stat": "anon 700\ninactive_file 300\n", "memory.max": "2000\n",
+		"memory.events": "oom 2\noom_kill 1\n", "cpu.stat": "usage_usec 6000000\nuser_usec 1\n",
+	})
+	write("free", map[string]string{"memory.current": "100\n", "memory.max": "max\n"})
+	processes := []processStat{
+		{startTime: 900, owner: processOwner{container: "limited", containerPath: "/limited"}},
+		{startTime: 500, owner: processOwner{container: "limited", containerPath: "/limited"}},
+		{startTime: 500, owner: processOwner{container: "free", containerPath: "/free"}},
+		{startTime: 500, owner: processOwner{container: "gone", containerPath: "/gone"}},
+		{startTime: 500, owner: processOwner{service: "nginx"}},
+	}
+	c := New("/proc", root, "test")
+	c.previousContainerCPU = map[string]uint64{"limited": 1_000_000}
+	// 5 s de CPU en 10 s con 2 núcleos: 25% de la máquina.
+	containers, usage := c.readContainers(processes, 10, 2, 1_700_000_000)
+	if len(containers) != 2 || usage["limited"] != 6_000_000 {
+		t.Fatalf("contenedores inesperados: %+v %v", containers, usage)
+	}
+	limited, free := containers[0], containers[1]
+	if limited.Mem != 700 || limited.MemLimit == nil || *limited.MemLimit != 2000 || limited.OOMKills != 1 || limited.CPUPct != 25 || limited.StartedAt != 1_700_000_005 {
+		t.Fatalf("contenedor con límite inesperado: %+v", limited)
+	}
+	if free.MemLimit != nil || free.CPUPct != 0 {
+		t.Fatalf("sin límite ni lectura anterior: %+v", free)
 	}
 }
 

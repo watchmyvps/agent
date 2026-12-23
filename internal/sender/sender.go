@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -30,7 +31,19 @@ type ResponseError struct {
 func (e *ResponseError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Message) }
 
 func New(endpoint, token, userAgent string) *Sender {
-	return &Sender{endpoint: endpoint, token: token, userAgent: userAgent, client: &http.Client{Timeout: 10 * time.Second}}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = dialPreferringIPv4
+	return &Sender{endpoint: endpoint, token: token, userAgent: userAgent, client: &http.Client{Timeout: 10 * time.Second, Transport: transport}}
+}
+
+// dialPreferringIPv4 se conecta por IPv4 y, si no se puede, por lo que haya. WatchMyVPS prueba desde fuera los puertos de la dirección
+// que ve aquí, y un puerto puede estar abierto solo en IPv4.
+func dialPreferringIPv4(ctx context.Context, network, address string) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
+	if connection, err := dialer.DialContext(ctx, "tcp4", address); err == nil {
+		return connection, nil
+	}
+	return dialer.DialContext(ctx, network, address)
 }
 
 // Los reintentos caben dentro de un intervalo de 60 s; si fallan todos, el siguiente envío lleva datos frescos.

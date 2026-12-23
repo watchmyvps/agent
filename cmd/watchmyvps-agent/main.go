@@ -30,7 +30,7 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	metrics := collector.New("/proc", "/sys/fs/cgroup", version)
+	metrics := collector.New("/proc", "/sys/fs/cgroup", "/run/systemd/sessions", version)
 
 	switch {
 	case *showVersion:
@@ -93,12 +93,17 @@ func run(ctx context.Context, logger *slog.Logger, metrics *collector.Collector,
 	// El primer envío sale a los 5 s para que el panel muestre datos enseguida.
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
+	// Una sesión de SSH puede durar segundos: se mira más seguido de lo que se envía.
+	sshTicker := time.NewTicker(5 * time.Second)
+	defer sshTicker.Stop()
 	failing := false
 	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("agent stopped")
 			return
+		case <-sshTicker.C:
+			metrics.WatchSSH()
 		case <-timer.C:
 			timer.Reset(cfg.Interval)
 			payload, err := metrics.Collect(cfg.Interval)
@@ -106,6 +111,9 @@ func run(ctx context.Context, logger *slog.Logger, metrics *collector.Collector,
 				sendCtx, cancel := context.WithTimeout(ctx, cfg.Interval-time.Second)
 				err = client.Send(sendCtx, payload)
 				cancel()
+			}
+			if err == nil {
+				metrics.Delivered()
 			}
 			var responseErr *sender.ResponseError
 			// 429: el backend ya tiene un dato reciente (el de -check al instalar, o un reinicio del agente). No es una falla.

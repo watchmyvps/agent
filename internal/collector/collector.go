@@ -28,6 +28,10 @@ type Payload struct {
 	// Solo con cgroup v2 (Ubuntu 22.04, Debian 11 o más nuevos). Vacío si no hay contenedores.
 	Containers []Container `json:"containers,omitempty"`
 	OOMKills   *uint64     `json:"oom_kills,omitempty"`
+	// Puertos TCP que escuchan más allá de la propia máquina. No va si no se pudo leer.
+	OpenPorts []int `json:"open_ports,omitzero"`
+	// Sesiones de SSH vistas desde el envío anterior. No va si no hay systemd-logind; vacío si nadie entró.
+	SSH []SSHSession `json:"ssh,omitzero"`
 }
 
 type AgentInfo struct {
@@ -101,9 +105,10 @@ type processKey struct {
 
 // Collector guarda la lectura anterior: CPU, red y procesos se calculan como diferencia entre dos lecturas.
 type Collector struct {
-	procRoot   string
-	cgroupRoot string
-	version    string
+	procRoot     string
+	cgroupRoot   string
+	sessionsRoot string
+	version      string
 
 	previousAt        time.Time
 	previousTotal     cpuTimes
@@ -113,10 +118,13 @@ type Collector struct {
 	// Microsegundos de CPU usados por cada contenedor en la lectura anterior.
 	previousContainerCPU map[string]uint64
 	primed               bool
+
+	// Vistas por WatchSSH y todavía sin enviar.
+	sshSessions []SSHSession
 }
 
-func New(procRoot, cgroupRoot, version string) *Collector {
-	return &Collector{procRoot: procRoot, cgroupRoot: cgroupRoot, version: version}
+func New(procRoot, cgroupRoot, sessionsRoot, version string) *Collector {
+	return &Collector{procRoot: procRoot, cgroupRoot: cgroupRoot, sessionsRoot: sessionsRoot, version: version}
 }
 
 // Prime toma la lectura base. Sin ella, la primera medición de CPU no tendría con qué compararse.
@@ -197,6 +205,9 @@ func (c *Collector) Collect(interval time.Duration) (*Payload, error) {
 	payload.Procs = topProcesses(processes, c.previousProcTicks, elapsed, cpuCount, memory.total, bootTime)
 	containers, containerCPU := c.readContainers(processes, elapsed, cpuCount, bootTime)
 	payload.Containers = containers
+	payload.OpenPorts = c.readOpenPorts()
+	c.WatchSSH()
+	payload.SSH = c.sshSessions
 
 	c.previousAt = now
 	c.previousTotal = total

@@ -210,7 +210,7 @@ func TestReadContainers(t *testing.T) {
 		{startTime: 500, owner: processOwner{container: "gone", containerPath: "/gone"}},
 		{startTime: 500, owner: processOwner{service: "nginx"}},
 	}
-	c := New("/proc", root, "test")
+	c := New("/proc", root, "", "test")
 	c.previousContainerCPU = map[string]uint64{"limited": 1_000_000}
 	// 5 s de CPU en 10 s con 2 núcleos: 25% de la máquina.
 	containers, usage := c.readContainers(processes, 10, 2, 1_700_000_000)

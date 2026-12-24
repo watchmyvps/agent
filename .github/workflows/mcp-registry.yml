@@ -1,0 +1,32 @@
+# Publica la ficha del MCP de WatchMyVPS en registry.modelcontextprotocol.io cuando cambia mcp-server.json.
+# Para cambiar la ficha hay que subir también su "version": el registro no acepta dos veces la misma.
+# No usa claves: el registro comprueba con GitHub que la publica este repo (id-token).
+name: mcp-registry
+
+on:
+  push:
+    branches: [master]
+    paths: [.github/mcp-server.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      PUBLISHER_URL: https://github.com/modelcontextprotocol/registry/releases/download/v1.8.28/mcp-publisher_linux_amd64.tar.gz
+      PUBLISHER_SHA256: 8ba42ca239ce11eea875c006dd258e7992ee0bbac2ebc8adcb3a5aeeb9493943
+    steps:
+      - uses: actions/checkout@v5
+      - name: Descargar mcp-publisher y comprobar que es el esperado
+        run: |
+          curl -fsSL -o publisher.tar.gz "$PUBLISHER_URL"
+          echo "$PUBLISHER_SHA256  publisher.tar.gz" | sha256sum -c
+          tar xzf publisher.tar.gz mcp-publisher
+      - name: Publicar la ficha
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish .github/mcp-server.json
